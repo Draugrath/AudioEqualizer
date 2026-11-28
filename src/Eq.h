@@ -407,23 +407,95 @@ namespace Eq
 		return peak;
 	}
 
-	inline float SoftLimit(float a_sample)
+	class Limiter
 	{
-		constexpr float kKnee = 0.95f;
-		const float     size = std::fabs(a_sample);
-		if (!(size > kKnee)) {
-			return a_sample;
+	public:
+		void Prepare(double a_rate, std::uint32_t a_channels, std::uint32_t a_deviceChannels)
+		{
+			release = std::exp(-1.0 / (kReleaseSeconds * a_rate));
+			holdFrames = static_cast<std::uint32_t>(kHoldSeconds * a_rate);
+			stereoFold = a_channels == 6 && a_deviceChannels == 2;
+			Reset();
 		}
-		const float limited = kKnee + (1.0f - kKnee) * std::tanh((size - kKnee) / (1.0f - kKnee));
-		return a_sample < 0.0f ? -limited : limited;
-	}
 
-	inline void Limit(float* a_samples, std::uint32_t a_frames, std::uint32_t a_channels)
-	{
-		const std::size_t count = static_cast<std::size_t>(a_frames) * a_channels;
-		for (std::size_t i = 0; i < count; ++i) {
-			a_samples[i] = SoftLimit(a_samples[i]);
+		void Reset()
+		{
+			gain = 1.0;
+			held = 0;
 		}
+
+		[[nodiscard]] double GainDb() const { return 20.0 * std::log10(gain); }
+
+		void Process(float* a_samples, std::uint32_t a_frames, std::uint32_t a_channels)
+		{
+			for (std::uint32_t frame = 0; frame < a_frames; ++frame) {
+				float* const sample = a_samples + static_cast<std::size_t>(frame) * a_channels;
+				const double peak = stereoFold ? FoldPeak(sample) : ChannelPeak(sample, a_channels);
+				const double target = peak > kCeiling ? kCeiling / peak : 1.0;
+				if (target < gain) {
+					gain = target;
+					held = holdFrames;
+				} else if (held > 0) {
+					--held;
+				} else {
+					gain = target + (gain - target) * release;
+				}
+				if (gain < 1.0) {
+					for (std::uint32_t channel = 0; channel < a_channels; ++channel) {
+						sample[channel] = static_cast<float>(static_cast<double>(sample[channel]) * gain);
+					}
+				}
+			}
+		}
+
+		static double FoldPeak(const float* a_sample)
+		{
+			const double fl = a_sample[0];
+			const double fr = a_sample[1];
+			const double common = kFoldCenter * a_sample[2] + kFoldLfe * a_sample[3];
+			const double bl = a_sample[4];
+			const double br = a_sample[5];
+			const double left = kFoldFront * fl + common + kFoldRear * bl + kFoldRearOther * br;
+			const double right = kFoldFront * fr + common + kFoldRear * br + kFoldRearOther * bl;
+			return (std::max)(std::fabs(left), std::fabs(right));
+		}
+
+	private:
+		static double ChannelPeak(const float* a_sample, std::uint32_t a_channels)
+		{
+			double peak = 0.0;
+			for (std::uint32_t channel = 0; channel < a_channels; ++channel) {
+				peak = (std::max)(peak, static_cast<double>(std::fabs(a_sample[channel])));
+			}
+			return peak;
+		}
+
+		static constexpr double kCeiling = 0.89125093813374556;
+		static constexpr double kHoldSeconds = 0.025;
+		static constexpr double kReleaseSeconds = 0.1;
+		static constexpr double kFoldFront = 81.0 / 275.0;
+		static constexpr double kFoldCenter = 229.0 / 1100.0;
+		static constexpr double kFoldLfe = 1.0 / 11.0;
+		static constexpr double kFoldRear = 277.0 / 1100.0;
+		static constexpr double kFoldRearOther = 17.0 / 110.0;
+
+		double        gain{ 1.0 };
+		double        release{ 0.0 };
+		std::uint32_t held{ 0 };
+		std::uint32_t holdFrames{ 0 };
+		bool          stereoFold{ false };
+	};
+
+	inline float MeterPeak(const float* a_samples, std::uint32_t a_frames, std::uint32_t a_channels, bool a_stereoFold)
+	{
+		if (!a_stereoFold || a_channels != 6) {
+			return PeakOf(a_samples, a_frames, a_channels);
+		}
+		double peak = 0.0;
+		for (std::uint32_t frame = 0; frame < a_frames; ++frame) {
+			peak = (std::max)(peak, Limiter::FoldPeak(a_samples + static_cast<std::size_t>(frame) * 6));
+		}
+		return static_cast<float>(peak);
 	}
 
 	class Processor
@@ -851,8 +923,9 @@ namespace Eq
 	class Balancer
 	{
 	public:
-		void Prepare(double a_rate)
+		void Prepare(double a_rate, bool a_stereoFold = false)
 		{
+			stereoFold = a_stereoFold;
 			used = 0;
 			for (std::size_t band = 0; band < kBalanceBands; ++band) {
 				const double frequency = BalanceFrequency(band);
@@ -897,6 +970,7 @@ namespace Eq
 		void Reset()
 		{
 			detectorState = {};
+			detectorStateRight = {};
 			bellState = {};
 			power = {};
 			quick = 0.0;
@@ -916,6 +990,7 @@ namespace Eq
 		void ClearFilters()
 		{
 			detectorState = {};
+			detectorStateRight = {};
 			bellState = {};
 		}
 
@@ -956,8 +1031,8 @@ namespace Eq
 		static constexpr double        kFloorDb = -80.0;
 		static constexpr double        kSilenceDb = -70.0;
 		static constexpr double        kKneeDb = 1.5;
-		static constexpr double        kMaxCutDb = 6.0;
-		static constexpr double        kMaxBoostDb = 3.0;
+		static constexpr double        kMaxCutDb = 12.0;
+		static constexpr double        kMaxBoostDb = 9.0;
 
 		[[nodiscard]] Coefficients Bell(std::size_t a_band, double a_gainDb) const
 		{
@@ -966,8 +1041,44 @@ namespace Eq
 			return { (1.0 + bellAlpha[a_band] * a) / a0, -2.0 * cosine[a_band] / a0, (1.0 - bellAlpha[a_band] * a) / a0, -2.0 * cosine[a_band] / a0, (1.0 - bellAlpha[a_band] / a) / a0 };
 		}
 
+		static double Filter(const Coefficients& a_c, std::array<double, 2>& a_z, double a_in)
+		{
+			const double out = a_c.b0 * a_in + a_z[0];
+			a_z[0] = a_c.b1 * a_in - a_c.a1 * out + a_z[1];
+			a_z[1] = a_c.b2 * a_in - a_c.a2 * out;
+			return out;
+		}
+
+		void DetectFold(const float* a_block, std::uint32_t a_frames, std::uint32_t a_stride)
+		{
+			constexpr double kFront = 81.0 / 275.0;
+			constexpr double kCenter = 229.0 / 1100.0;
+			constexpr double kLfe = 1.0 / 11.0;
+			constexpr double kRear = 277.0 / 1100.0;
+			constexpr double kRearOther = 17.0 / 110.0;
+			for (std::uint32_t frame = 0; frame < a_frames; ++frame) {
+				const float* s = a_block + static_cast<std::size_t>(frame) * a_stride;
+				const double common = kCenter * s[2] + kLfe * s[3];
+				const double left = kFront * s[0] + common + kRear * s[4] + kRearOther * s[5];
+				const double right = kFront * s[1] + common + kRear * s[5] + kRearOther * s[4];
+				quick += (0.5 * (left * left + right * right) - quick) * quickStep;
+				const bool sounding = quick > kSilencePower;
+				for (std::size_t band = 0; band < used; ++band) {
+					const double l = Filter(detector[band], detectorState[band], left);
+					const double r = Filter(detector[band], detectorStateRight[band], right);
+					if (sounding) {
+						power[band] += (0.5 * (l * l + r * r) - power[band]) * powerStep[band];
+					}
+				}
+			}
+		}
+
 		void Detect(const float* a_block, std::uint32_t a_frames, std::uint32_t a_stride, std::uint32_t a_channels, const float* a_weights)
 		{
+			if (stereoFold && a_channels == 6) {
+				DetectFold(a_block, a_frames, a_stride);
+				return;
+			}
 			for (std::uint32_t frame = 0; frame < a_frames; ++frame) {
 				double mono = 0.0;
 				for (std::uint32_t channel = 0; channel < a_channels; ++channel) {
@@ -1065,6 +1176,7 @@ namespace Eq
 			if (idle) {
 				power = {};
 				detectorState = {};
+				detectorStateRight = {};
 			}
 		}
 
@@ -1107,7 +1219,9 @@ namespace Eq
 		std::array<Coefficients, kBalanceBands>                                      bells{};
 		std::array<std::array<double, kBalanceBands>, kBalanceBands>                 spread{};
 		std::array<std::array<double, 2>, kBalanceBands>                             detectorState{};
+		std::array<std::array<double, 2>, kBalanceBands>                             detectorStateRight{};
 		std::array<std::array<std::array<double, 2>, kBalanceBands>, kMaxChannels> bellState{};
+		bool                                                                         stereoFold{ false };
 		std::array<double, kBalanceBands>                                            power{};
 		std::array<double, kBalanceBands>                                            calibration{};
 		double                                                                       quick{ 0.0 };

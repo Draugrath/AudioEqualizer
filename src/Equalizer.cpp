@@ -116,6 +116,7 @@ namespace
 			processor.Reset();
 			balancer.Reset();
 			autoGain.Reset();
+			limiter.Reset();
 		}
 
 		std::int32_t LockForProcess(std::uint32_t, const RE::XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS* a_input, std::uint32_t, const RE::XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS*) override
@@ -125,8 +126,9 @@ namespace
 			mixWeights = MixWeights(channels);
 			sampleRate.store(format.nSamplesPerSec);
 			processor.Reset();
-			balancer.Prepare(format.nSamplesPerSec);
+			balancer.Prepare(format.nSamplesPerSec, channels == 6 && deviceChannels == 2);
 			autoGain.Prepare(format.nSamplesPerSec);
+			limiter.Prepare(format.nSamplesPerSec, channels, deviceChannels);
 			Publish(pendingBands, pendingInput, pendingOutput, pendingEnabled, pendingBalance, pendingAuto);
 			bypass.Prepare(format.nSamplesPerSec, static_cast<std::size_t>(a_input->maxFrameCount) * channels, pendingEnabled);
 			return kOk;
@@ -154,7 +156,7 @@ namespace
 			wasSilent = silent;
 			const bool metering = capture.load(std::memory_order_relaxed);
 			if (metering) {
-				Note(peakInput, silent ? 0.0f : Eq::PeakOf(samples, a_input->validFrameCount, channels) * static_cast<float>(slots[front].filter.inputGain));
+				Note(peakInput, silent ? 0.0f : Eq::MeterPeak(samples, a_input->validFrameCount, channels, deviceChannels == 2) *static_cast<float>(slots[front].filter.inputGain));
 			}
 			const bool wanted = enabledFlag.load(std::memory_order_relaxed);
 			if (a_enabled && !silent && bypass.Active(wanted)) {
@@ -164,15 +166,14 @@ namespace
 				if (bypass.Resuming(wanted)) {
 					processor.Reset();
 					balancer.ClearFilters();
+					limiter.Reset();
 				}
 				bypass.Keep(samples, count, channels, wanted);
 				balancer.Process(samples, count, channels, mixWeights.data(), balanceAmount.load(std::memory_order_relaxed));
 				processor.Process(slots[front].filter, samples, count, channels);
 				autoGain.Apply(samples, count, channels, slots[front].eqPower, balancer, autoOn.load(std::memory_order_relaxed));
-				if (processor.Working() || balancer.Working() || autoGain.Working()) {
-					Eq::Limit(samples, count, channels);
-				}
 				bypass.Blend(samples, count, channels, wanted);
+				limiter.Process(samples, count, channels);
 				for (std::size_t band = 0; band < Eq::kBalanceBands; ++band) {
 					balanceShown[band].store(band < balancer.Bands() ? static_cast<float>(balancer.Gain(band)) : 0.0f, std::memory_order_relaxed);
 				}
@@ -180,7 +181,7 @@ namespace
 				_mm_setcsr(oldState);
 			}
 			if (metering) {
-				Note(peakOutput, silent ? 0.0f : Eq::PeakOf(samples, a_input->validFrameCount, channels));
+				Note(peakOutput, silent ? 0.0f : Eq::MeterPeak(samples, a_input->validFrameCount, channels, deviceChannels == 2));
 				Capture(silent ? nullptr : samples, a_input->validFrameCount);
 			}
 			LARGE_INTEGER ended{};
@@ -361,7 +362,11 @@ namespace
 		std::uint32_t                channels{ 2 };
 		std::array<float, Eq::kMaxChannels> mixWeights{ 0.5f, 0.5f };
 		Eq::Processor                processor;
+		Eq::Limiter                  limiter;
 		std::string                  shown;
+
+	public:
+		std::uint32_t                deviceChannels{ 0 };
 	};
 
 	Effect&     effect = *new Effect;
@@ -388,6 +393,8 @@ void Equalizer::Attach()
 	RE::XAUDIO2_VOICE_DETAILS details{};
 	reinterpret_cast<RE::IXAudio2Voice*>(master)->GetVoiceDetails(&details);
 	logger::info("Audio system {}: master voice {} channels at {} Hz.", system.c_str(), details.InputChannels, details.InputSampleRate);
+	effect.deviceChannels = audio->outputFormat.Format.nChannels;
+	logger::info("Output device: {} channels, limiter watches {}.", effect.deviceChannels, details.InputChannels == 6 && effect.deviceChannels == 2 ? "the stereo fold" : "each channel");
 
 	Apply();
 	RE::XAUDIO2_EFFECT_DESCRIPTOR descriptor{ &effect, 1, details.InputChannels };

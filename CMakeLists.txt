@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(AudioEqualizer VERSION 1.0.2 LANGUAGES CXX)
+project(AudioEqualizer VERSION 1.0.4 LANGUAGES CXX)
 
 set(PLUGIN_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
 if(PLUGIN_VERSION_PATCH STREQUAL "")
@@ -8,7 +8,7 @@ endif()
 
 set(PLUGIN_AUTHOR "Draugrath")
 set(PLUGIN_COPYRIGHT "Copyright © 2026 ${PLUGIN_AUTHOR}.")
-set(PLUGIN_DESCRIPTION "Audio Equalizer for Skyrim SE and AE, for SKSE Menu Framework.")
+set(PLUGIN_DESCRIPTION "Audio Equalizer for Skyrim SE, AE and VR, for SKSE Menu Framework.")
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,7 +67,7 @@ endif()
 set(BUILD_TESTS OFF CACHE BOOL "Disable CommonLibSSE tests" FORCE)
 set(ENABLE_SKYRIM_SE ON CACHE BOOL "Enable Skyrim SE" FORCE)
 set(ENABLE_SKYRIM_AE ON CACHE BOOL "Enable Skyrim AE" FORCE)
-set(ENABLE_SKYRIM_VR OFF CACHE BOOL "Disable Skyrim VR" FORCE)
+set(ENABLE_SKYRIM_VR ON CACHE BOOL "Enable Skyrim VR" FORCE)
 # CommonLib's prebuilt bundle is compiled for SE, AE, and VR together. Force its source
 # build so the runtime macros in this plugin are limited to SE and AE.
 set(COMMONLIB_PREBUILT OFF CACHE BOOL "Disable all-runtime CommonLib prebuilt" FORCE)
